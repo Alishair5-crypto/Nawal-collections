@@ -1,7 +1,7 @@
 
 
 
-import React,{useEffect,useMemo,useState} from "react";
+import React,{useEffect,useMemo,useRef,useState} from "react";
 import{createRoot}from"react-dom/client";
 import{Search,ShoppingBag,Heart,User,Menu,X,ChevronDown,Plus,Minus,Trash2,ArrowRight,ShieldCheck,Truck,RotateCcw,Settings,Package,Users,Image as ImageIcon,LogOut,CheckCircle,Lock,UserPlus,MessageCircle,MapPin,Phone,Mail,ClipboardList}from"lucide-react";
 import{supabase}from"./lib/supabase";
@@ -25,6 +25,7 @@ function App(){
  const[cart,setCart]=useState(()=>JSON.parse(localStorage.getItem("nawal_cart")||"[]"));
  const[query,setQuery]=useState(""),[filter,setFilter]=useState("All"),[cartOpen,setCartOpen]=useState(false),[admin,setAdmin]=useState(false),[checkout,setCheckout]=useState(false),[menu,setMenu]=useState(false),[editing,setEditing]=useState(null),[selected,setSelected]=useState(null),[authOpen,setAuthOpen]=useState(false),[authMode,setAuthMode]=useState("login"),[pendingOrder,setPendingOrder]=useState(null),[confirmation,setConfirmation]=useState(null),[user,setUser]=useState(null),[profile,setProfile]=useState(null),[loading,setLoading]=useState(true),[notice,setNotice]=useState("");
  const total=cart.reduce((s,p)=>s+p.price*p.q,0),count=cart.reduce((s,p)=>s+p.q,0);
+ const orderInFlightRef=useRef(false);
  useEffect(()=>localStorage.setItem("nawal_cart",JSON.stringify(cart)),[cart]);
  useEffect(()=>localStorage.setItem("nawal_wish",JSON.stringify(wish)),[wish]);
  useEffect(()=>{document.body.style.overflow=(selected||checkout||authOpen||admin||confirmation)?"hidden":"";return()=>{document.body.style.overflow=""}},[selected,checkout,authOpen,admin,confirmation]);
@@ -80,43 +81,88 @@ function App(){
  const add=p=>{if(!p.stock){setNotice("This product is sold out.");return;}setCart(c=>{const x=c.find(i=>i.id===p.id);return x?c.map(i=>i.id===p.id?{...i,q:Math.min(i.q+1,p.stock)}:i):[...c,{...p,q:1}]});setCartOpen(true)};
  const setQty=(id,q)=>setCart(c=>c.map(i=>i.id===id?{...i,q:Math.max(1,Math.min(q,i.stock))}:i));
  const savePendingAndAuth=data=>{setPendingOrder(data);setAuthMode("login");setAuthOpen(true)};
- const submitOrder=async data=>{const{data:{user:currentUser}}=supabase?await supabase.auth.getUser():{data:{user:null}};if(!currentUser){savePendingAndAuth(data);return;}await createOrder(data,currentUser)};
- async function createOrder(data,currentUser=null){
-  if(!supabase)return;
-  let activeUser=currentUser;
-  if(!activeUser){const{data:{user:authUser}}=await supabase.auth.getUser();activeUser=authUser;}
-  if(!activeUser){setPendingOrder(data);setAuthMode("login");setAuthOpen(true);return;}
+ const submitOrder=async data=>{
+  if(!supabase){setNotice("Checkout is temporarily unavailable. Please try again later.");return;}
   if(!cart.length){setNotice("Your bag is empty.");return;}
-  const orderNumber=makeOrderNumber();
-  const shipping=0;
-  const subtotal=cart.reduce((s,p)=>s+p.price*p.q,0);
-  const payload={
-   p_customer_id:activeUser.id,
-   p_customer_name:data.name,
-   p_customer_phone:data.phone,
-   p_city:data.city,
-   p_address:data.address,
-   p_payment_method:data.payment,
-   p_notes:data.notes||null,
-   p_subtotal:subtotal,
-   p_shipping:shipping,
-   p_total:subtotal+shipping
-  };
-  const{data:result,error}=await supabase.rpc("create_order",payload);
-  if(error){setNotice(error.message);return;}
-  const orderId=result?.id;
-  const insertedItems=cart.map(p=>({order_id:orderId,product_id:p.id,quantity:p.q}));
-  const itemsResp=await supabase.from("order_items").insert(insertedItems);
-  if(itemsResp.error){setNotice(`Order created, but items could not be saved: ${itemsResp.error.message}`);return;}
-  for(const p of cart){
-   const{data:stockResult,error:stockError}=await supabase.rpc("decrease_stock",{p_product_id:p.id,p_quantity:p.q});
-   if(stockError||stockResult!==true){setNotice(`Order ${result?.order_number||orderNumber} was saved, but stock could not be updated for ${p.name}.`);break;}
+  try{
+   const{data:{user:currentUser},error}=await supabase.auth.getUser();
+   if(error)throw error;
+   if(!currentUser){savePendingAndAuth(data);return;}
+   await createOrder(data,currentUser);
+  }catch(error){
+   console.error("Checkout authentication failed:",error);
+   setNotice("We couldn't verify your account. Please sign in again and retry.");
   }
-  setCart([]);setCheckout(false);setCartOpen(false);
-  const msg=[`NAWAL COLLECTIONS — ORDER ${result?.order_number||orderNumber}`,"",...cart.map((p,i)=>`${i+1}. ${p.name} × ${p.q} — ${money(p.price*p.q)}`),"",`Total: ${money(subtotal+shipping)}`,`Name: ${data.name}`,`Phone: ${data.phone}`,`City: ${data.city}`,`Address: ${data.address}`,`Payment: ${data.payment}`,`Notes: ${data.notes||"-"}`].join("\n");
-  setConfirmation({orderNumber:result?.order_number||orderNumber,total:result?.total??(subtotal+shipping),message:msg});
-  setPendingOrder(null);
-  await loadProducts();
+ };
+ async function createOrder(data,currentUser=null){
+  if(!supabase){setNotice("Checkout is temporarily unavailable. Please try again later.");return;}
+  if(orderInFlightRef.current)return;
+  let activeUser=currentUser;
+  try{
+   if(!activeUser){
+    const{data:{user:authUser},error}=await supabase.auth.getUser();
+    if(error)throw error;
+    activeUser=authUser;
+   }
+   if(!activeUser){setPendingOrder(data);setAuthMode("login");setAuthOpen(true);return;}
+   if(!cart.length){setNotice("Your bag is empty.");return;}
+
+   orderInFlightRef.current=true;
+   setNotice("");
+   const payload={
+    p_order_number:makeOrderNumber(),
+    p_customer_name:data.name.trim(),
+    p_customer_phone:data.phone.trim(),
+    p_customer_email:activeUser.email||null,
+    p_city:data.city.trim(),
+    p_address:data.address.trim(),
+    p_notes:data.notes?.trim()||null,
+    p_payment_method:data.payment,
+    p_items:cart.map(item=>({product_id:item.id,quantity:item.q}))
+   };
+
+   // The database function creates the order, snapshots authoritative prices,
+   // writes order_items and decrements stock in one PostgreSQL transaction.
+   const{data:result,error}=await supabase.rpc("create_order_and_decrement_stock",payload);
+   if(error)throw error;
+   const order=Array.isArray(result)?result[0]:result;
+   if(!order?.id||!order?.order_number){
+    throw new Error("Checkout returned an incomplete order confirmation.");
+   }
+
+   const message=[
+    `NAWAL COLLECTIONS — ORDER ${order.order_number}`,
+    "",
+    ...cart.map((item,index)=>`${index+1}. ${item.name} × ${item.q}`),
+    "",
+    `Total: ${money(order.total)}`,
+    `Name: ${data.name}`,
+    `Phone: ${data.phone}`,
+    `City: ${data.city}`,
+    `Address: ${data.address}`,
+    `Payment: ${data.payment}`,
+    `Notes: ${data.notes||"-"}`
+   ].join("\\n");
+
+   setCart([]);
+   setCheckout(false);
+   setCartOpen(false);
+   setConfirmation({orderNumber:order.order_number,total:Number(order.total),message});
+   setPendingOrder(null);
+   await loadProducts();
+  }catch(error){
+   console.error("Atomic checkout failed:",error);
+   const detail=String(error?.message||"");
+   if(/insufficient stock|product is no longer available/i.test(detail)){
+    setNotice("Stock changed while you were checking out. Your order was not placed. Please review your bag.");
+   }else if(/authentication required|jwt|not authenticated/i.test(detail)){
+    setNotice("Your session has expired. Please sign in again to complete your order.");
+   }else{
+    setNotice("We couldn't place your order. Your bag is unchanged; please retry or contact support if the problem continues.");
+   }
+  }finally{
+   orderInFlightRef.current=false;
+  }
  }
  async function onAuthenticated(){
   const{data:{user:currentUser}}=supabase?await supabase.auth.getUser():{data:{user:null}};
