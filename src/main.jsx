@@ -97,6 +97,7 @@ function App(){
  async function createOrder(data,currentUser=null){
   if(!supabase){setNotice("Checkout is temporarily unavailable. Please try again later.");return;}
   if(orderInFlightRef.current)return;
+  orderInFlightRef.current=true;
   let activeUser=currentUser;
   try{
    if(!activeUser){
@@ -107,7 +108,6 @@ function App(){
    if(!activeUser){setPendingOrder(data);setAuthMode("login");setAuthOpen(true);return;}
    if(!cart.length){setNotice("Your bag is empty.");return;}
 
-   orderInFlightRef.current=true;
    setNotice("");
    const payload={
     p_order_number:makeOrderNumber(),
